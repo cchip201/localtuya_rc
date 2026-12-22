@@ -1,4 +1,5 @@
 """Support for Tuya IR Remote Control."""
+import json
 import logging
 import asyncio
 import struct
@@ -16,6 +17,7 @@ from .const import (
     CONF_CONTROL_TYPE,
     CONF_CLOUD_INFO,
     CONF_PERSISTENT_CONNECTION,
+    CONF_HAS_TEMP_HUMIDITY_SENSOR,
     CODE_STORAGE_VERSION,
     CODE_STORAGE_CODES,
     NOTIFICATION_TITLE,
@@ -46,6 +48,7 @@ from homeassistant.components.remote import (
 from homeassistant.helpers.storage import Store
 
 from .rc_encoder import rc_auto_encode, rc_auto_decode
+from .status import dp_query_unsupported
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     {
@@ -65,6 +68,11 @@ _LOGGER = logging.getLogger(__name__)
 # Serialize Home Assistant polls and actions before executor work; the instance
 # lock protects TinyTuya I/O.
 PARALLEL_UPDATES = 1
+
+
+def _yaml_quote(value):
+    """Quote a name for a YAML example, so that e.g. "off" is not read as False."""
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 async def async_setup_entry(hass, entry, async_add_entities, discovery_info=None):
@@ -109,6 +117,13 @@ class TuyaRC(RemoteEntity):
     _CONNECTION_RETRY_DELAY = 0.5
     _CONNECTION_RETRY_LIMIT = 2
 
+    # Standard Tuya DPs reported by IR hubs that bundle a temperature/humidity
+    # sensor (Tuya category "wnykq"), independent of control_type. Not every
+    # hub has this hardware, so these keys are simply absent from status()'s
+    # dps on ones that don't.
+    DP_TEMPERATURE = "101"  # temp_current, tenths of a degree Celsius
+    DP_HUMIDITY = "102"     # humidity_value, percent
+
     def __init__(self, name, dev_id, address, local_key, protocol_version, persistent_connection=DEFAULT_PERSISTENT_CONNECTION, cloud_info=None, control_type=0, entry=None):
         self._name = name
         self._dev_id = dev_id
@@ -119,15 +134,12 @@ class TuyaRC(RemoteEntity):
         self._cloud_info = cloud_info
         self._control_type = control_type or 0
         self._entry = entry
-        
+
         self._storage = None
         self._codes = {}
         self._available = False
-        # cmcore (2026-10-01): an unreachable blaster logged an ERROR on EVERY poll - ~125 lines an
-        # hour for one standing condition, 140 of the 212 errors Home Assistant kept, so the daily
-        # log read reached back only 1.2 h. The outage is logged once (WARNING) and its end once
-        # (INFO); the polls in between log at DEBUG.
-        self._down_logged = False
+        self._unavailable_logged = False
+        self._dps = {}
 
         self._device = None
         self._device_RF = None
@@ -188,6 +200,12 @@ class TuyaRC(RemoteEntity):
             self._device_RF = None
             _LOGGER.debug("RF device %s deinitialized.", self._dev_id)
 
+    @staticmethod
+    def _update_entry_data(hass, entry, new_data):
+        """Store data detected at runtime without reloading the entry; runs on the event loop."""
+        hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})["entry_data"] = dict(new_data)
+        hass.config_entries.async_update_entry(entry, data=new_data)
+
     def _persist_control_type(self, control_type):
         """Persist a freshly detected control_type to the config entry.
 
@@ -207,10 +225,33 @@ class TuyaRC(RemoteEntity):
         entry = self._entry
 
         def _do_update():
-            hass.config_entries.async_update_entry(entry, data=new_data)
+            self._update_entry_data(hass, entry, new_data)
 
         hass.loop.call_soon_threadsafe(_do_update)
         _LOGGER.debug("Persisted control_type=%s for %s", control_type, self._dev_id)
+
+    def _persist_has_temp_humidity_sensor(self):
+        """Persist that this device reports a temperature/humidity sensor.
+
+        Mirrors _persist_control_type(): once detected, sensor.py keeps
+        exposing the sensor entities even if a later poll (e.g. right after
+        a reboot) does not include those DPs in its status response yet.
+        """
+        if self.DP_TEMPERATURE not in self._dps or self.DP_HUMIDITY not in self._dps:
+            return
+        if not self._entry or self._entry.data.get(CONF_HAS_TEMP_HUMIDITY_SENSOR):
+            return
+        hass = getattr(self, "hass", None)
+        if hass is None:
+            return
+        entry = self._entry
+
+        def _do_update():
+            new_data = {**entry.data, CONF_HAS_TEMP_HUMIDITY_SENSOR: True}
+            self._update_entry_data(hass, entry, new_data)
+
+        hass.loop.call_soon_threadsafe(_do_update)
+        _LOGGER.debug("Persisted has_temp_humidity_sensor=True for %s", self._dev_id)
 
     @property
     def available(self):
@@ -255,7 +296,32 @@ class TuyaRC(RemoteEntity):
         if self._device:
             extra['control_type'] = self._device.control_type
         extra['learned_commands'] = str({device: str(list(commands.keys())) for device, commands in self._codes.items()})
+        # Mirrored here (rather than only exposed via the properties below) so
+        # that sensor.py's state-change subscription actually fires when
+        # these values change - see TuyaIRTemperatureSensor/TuyaIRHumiditySensor.
+        if self.temp_humidity_supported:
+            extra['temperature'] = self.temperature
+            extra['humidity'] = self.humidity
         return extra
+
+    @property
+    def temp_humidity_supported(self):
+        """Whether this device reports a temperature/humidity sensor."""
+        if self._entry and self._entry.data.get(CONF_HAS_TEMP_HUMIDITY_SENSOR):
+            return True
+        return self.DP_TEMPERATURE in self._dps and self.DP_HUMIDITY in self._dps
+
+    @property
+    def temperature(self):
+        """Current temperature in Celsius, or None if not reported."""
+        raw = self._dps.get(self.DP_TEMPERATURE)
+        return raw / 10 if isinstance(raw, (int, float)) else None
+
+    @property
+    def humidity(self):
+        """Current relative humidity in percent, or None if not reported."""
+        raw = self._dps.get(self.DP_HUMIDITY)
+        return raw if isinstance(raw, (int, float)) else None
 
     @property
     def supported_features(self):
@@ -367,6 +433,30 @@ class TuyaRC(RemoteEntity):
         """Turn the device off."""
         raise HomeAssistantError("Turning off is not supported for this device.")
 
+    def _err900_means_reachable(self, status):
+        """Return True when a protocol 3.5 hub's ERR 900 is a live connection."""
+        if not isinstance(status, dict):
+            return False
+        if str(status.get("Err", "")).strip() not in (str(ERR_JSON), "900"):
+            return False
+        try:
+            version = float(self._protocol_version)
+        except (TypeError, ValueError):
+            return False
+        return (
+            version >= 3.5
+            and self._device is not None
+            and self._device.control_type in (1, 2)
+        )
+
+    def _log_unavailable(self, message, *args, **kwargs):
+        """Log the start of an outage as an error; later polls of the same outage only at debug level."""
+        if self._unavailable_logged:
+            _LOGGER.debug(message, *args)
+        else:
+            _LOGGER.error(message, *args, **kwargs)
+            self._unavailable_logged = True
+
     def _update_availibility(self):
         if not self._lock.acquire(blocking=False):
             _LOGGER.debug("Skipping availability update for busy device %s", self._dev_id)
@@ -401,51 +491,42 @@ class TuyaRC(RemoteEntity):
                 )
                 self._device.study_end()
                 status = self._device.status()
-            _LOGGER.debug(f"Device status: {status}")
-            if status is None:
-                # The device answered, it just has nothing to report. Some IR
-                # blasters expose NO datapoints at all, so status() legitimately
-                # yields None for the whole life of a perfectly healthy device.
-                # Measured on a ZC-ZK UFO-R6 (2026-09-17): detect_available_dps()
-                # returns {} — nothing in the 201/202 range control type 1 polls,
-                # and nothing in the 1-13 range control type 2 polls — while
-                # send_button() works perfectly on the very same connection.
-                #
-                # Treating that as unavailable is not cosmetic. Home Assistant
-                # skips service calls to an unavailable entity, logging
-                # "Referenced entities ... are missing or not currently
-                # available", so remote.send_command silently does nothing and
-                # returns success. Every automation against such a blaster is a
-                # no-op that reports as a pass.
-                #
-                # This does NOT weaken offline detection, because a device that
-                # is genuinely gone does not return None. Measured against the
-                # same device on the same day:
-                #     unreachable address -> {'Err': '901', 'Error': 'Network
-                #                             Error: Unable to Connect'}
-                #     wrong local key     -> {'Err': '900', 'Error': 'Invalid
-                #                             JSON Response from Device'}
-                #     alive, no datapoints-> None
-                # Only the last case is treated as available; both failures still
-                # fall through to the dict branch below and mark the device down.
-                self._available = True
-            else:
-                self._available = bool(status) and "Error" not in status
+            # Hubs without DP_QUERY (IRC01_T1 and the same family) keep
+            # answering "json obj data unvalid" after the wake probe. The
+            # decrypted frame means they are online; do not mark them
+            # unavailable and do not store the error dict as datapoints.
+            # From @ohle90, issue #46.
+            # A protocol 3.5 ERR 900 with a known control type is the same
+            # idea for hubs whose payload text differs. Based on @dredwater,
+            # issue #24.
+            if (
+                dp_query_unsupported(status)
+                and self._device
+                and self._device.control_type in (1, 2)
+            ) or self._err900_means_reachable(status):
+                _LOGGER.debug(
+                    "Treating protocol %s status Err=900 as reachable; control_type=%s was accepted.",
+                    self._protocol_version,
+                    self._device.control_type if self._device else None,
+                )
+                status = None
+            _LOGGER.debug("Device status: %s", status)
+            # None means the device acknowledged the request with an empty
+            # packet: it is reachable but has no datapoints to report. Some IR
+            # blasters expose none at all, yet send_button() works on the same
+            # connection. An unreachable or misconfigured device does not give
+            # None; tinytuya returns an error dict for it (901, 902, 904, 905,
+            # 914), which still marks the device unavailable.
+            self._available = status is None or (bool(status) and "Error" not in status)
+            if self._available and isinstance(status, dict):
+                self._dps.update(status.get("dps") or {})
             if not self._available:
-                if self._down_logged:
-                    _LOGGER.debug("Device %s still not available, status: %s", self._dev_id, status)
-                else:
-                    _LOGGER.warning("Device %s is not available, status: %s - logged once until it is back",
-                                    self._dev_id, status)
-                    self._down_logged = True
+                self._log_unavailable("Device %s is not available, status: %s", self._dev_id, status)
         except Exception as e:
             self._available = False
-            if self._down_logged:
-                _LOGGER.debug("Device %s still failing to update, exception %s: %s", self._dev_id, type(e), e)
-            else:
-                _LOGGER.warning("Failed to update device %s, exception %s: %s - logged once until it is back",
-                                self._dev_id, type(e), e, exc_info=True)
-                self._down_logged = True
+            self._log_unavailable(
+                "Failed to update device %s, exception %s: %s", self._dev_id, type(e), e, exc_info=True
+            )
         # If status succeeded but tinytuya could not detect the control_type
         # (e.g. device was offline at the time of construction), force a
         # full re-init on the next poll so detection is retried with a now
@@ -464,11 +545,13 @@ class TuyaRC(RemoteEntity):
         if self._available and self._device and self._device.control_type:
             self._control_type = self._device.control_type
             self._persist_control_type(self._control_type)
+        if self._available:
+            self._persist_has_temp_humidity_sensor()
         if not self._available:
             self._deinit()
-        elif self._down_logged:
+        elif self._unavailable_logged:
             _LOGGER.info("Device %s is available again", self._dev_id)
-            self._down_logged = False
+            self._unavailable_logged = False
         _LOGGER.debug("Device %s is available: %s", self._dev_id, self._available)
 
     async def async_update(self):
@@ -596,7 +679,7 @@ class TuyaRC(RemoteEntity):
                 msg = f'Successfully learned command "<b>{command}</b>" for device "<b>{device}</b>", code:\r\n<pre>{decoded}</pre>' + \
                     (f"Raw code:<pre>{decoded_raw}</pre>" if not decoded.startswith("raw:") else "") + \
                     "\n\nNow you can use this device identifier and command name in your automations and scripts with the 'remote.send_command' service. Example:" + \
-                    f'<pre>service: remote.send_command\ntarget:\n  entity_id: {self.entity_id}\ndata:\n  device: {device}\n  command: {command}</pre>' + \
+                    f'<pre>service: remote.send_command\ntarget:\n  entity_id: {self.entity_id}\ndata:\n  device: {_yaml_quote(device)}\n  command: {_yaml_quote(command)}</pre>' + \
                     "\n\nOr you can use the button code directly in your automations and scripts with the 'remote.send_command' service. Example:" + \
                     direct_code_example + \
                     (f"\n\n{direct_code_example_raw}" if not decoded.startswith("raw:") else "")
